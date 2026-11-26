@@ -1,3 +1,16 @@
+/*
+ * ESP32-S3 Key-Off Load (KOL) Logger firmware
+ * 
+ * - Generates simulated current measurements every second
+ * - Displays live current and a rolling 5-minute graph on the ILI9341 LCD
+ * - Evaluates current against time-dependent thresholds
+ * - Records measurements and timestamps to an SD card
+ * - Hosts a Wi-Fi web interface for live monitoring and PASS/FAIL status
+ * - Supports resetting the test session, graph and SD logging via a push button
+ * - Uses FreeRTOS tasks, queues, mutexes and GPIO interrupts to manage operation
+ */
+
+
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -86,12 +99,20 @@ typedef struct
     uint8_t columns[5];
 } glyph_t;
 
+/*
+  5x7 bitmap font lookup table for rendering characters on the LCD.
+  Each character is represented by 5 bytes, corresponding to 5 pixel columns.
+  The lower 7 bits of each byte represent the 7 vertical pixels,
+  where a set bit (1) indicates an illuminated/foreground pixel.
+  Only characters required by the display interface are included.
+ */
 static const glyph_t font5x7[] = {
+    // spaces and punctuation
     {' ', {0x00, 0x00, 0x00, 0x00, 0x00}},
     {'.', {0x00, 0x60, 0x60, 0x00, 0x00}},
     {':', {0x00, 0x36, 0x36, 0x00, 0x00}},
     {'-', {0x08, 0x08, 0x08, 0x08, 0x08}},
-
+    // numbers
     {'0', {0x3E, 0x51, 0x49, 0x45, 0x3E}},
     {'1', {0x00, 0x42, 0x7F, 0x40, 0x00}},
     {'2', {0x42, 0x61, 0x51, 0x49, 0x46}},
@@ -102,7 +123,7 @@ static const glyph_t font5x7[] = {
     {'7', {0x01, 0x71, 0x09, 0x05, 0x03}},
     {'8', {0x36, 0x49, 0x49, 0x49, 0x36}},
     {'9', {0x06, 0x49, 0x49, 0x29, 0x1E}},
-
+    // uppercase letters
     {'A', {0x7E, 0x11, 0x11, 0x11, 0x7E}},
     {'B', {0x7F, 0x49, 0x49, 0x49, 0x36}},
     {'C', {0x3E, 0x41, 0x41, 0x41, 0x22}},
@@ -165,7 +186,7 @@ static SemaphoreHandle_t measurement_mutex;
 // pointer to queue used by scheduler to hold the fake measurements (this is equivalent to static struct QueueDefinition* measurement_queue)
 static QueueHandle_t measurement_queue;
 
-// array to hold the last GRAPH_W measurements for graphing
+// array to store the latest GRAPH_BUFFER_SIZE measurements
 static measurement_t samples[GRAPH_BUFFER_SIZE];
 
 // counter to keep track of how many samples are in the samples array
@@ -233,6 +254,7 @@ static void reset_button_task(void *pvParameters)
     }
 }
 
+// returns the current threshold in mA based on the elapsed time 
 static float threshold_ma_at(uint32_t elapsed_seconds)
 {
     float threshold = limit_stages[0].limit_ma;
@@ -270,7 +292,7 @@ static void fake_measurement_task(void *pvParameters)
 
     while (1)
     {
-        // Generate one measurement per second
+        // generate roughly one measurement per second
         vTaskDelay(pdMS_TO_TICKS(1000));
 
         if (xSemaphoreTake(measurement_mutex, portMAX_DELAY) == pdTRUE)
@@ -461,16 +483,16 @@ static void write_sd_measurement(const measurement_t *measurement)
 
             // Ts
             "NA");
-    fflush(sd_log_file); // flush the file buffer to ensure the data is written to the SD card
+    fflush(sd_log_file); // flush the file buffer, to help ensure that the data is written to the SD card 
 
     ESP_LOGI(SD_TAG, "SD line %lu written - Current: %.1f mA", (unsigned long)sd_line_number, measurement->current);
 
     sd_line_number++; // increment line number for next measurement
 
-    // stop after 20 measurements (for testing purposes)
+    // stop after SD_MAX_LOG_LINES measurements
     if (sd_line_number > SD_MAX_LOG_LINES)
     {
-        ESP_LOGI(SD_TAG, "20 measurements written");
+        ESP_LOGI(SD_TAG, "stopped logging to SD card after %d lines", SD_MAX_LOG_LINES);
 
         // Flush anything remaining
         fflush(sd_log_file);
@@ -557,6 +579,7 @@ static void draw_line(int x0, int y0, int x1, int y1, uint16_t colour)
     }
 }
 
+// draws a character on the LCD at the specified position, colour and scale
 static void draw_char(int x, int y, char character, uint16_t colour, int scale)
 {
     const uint8_t *columns = NULL;
@@ -599,17 +622,21 @@ static void draw_char(int x, int y, char character, uint16_t colour, int scale)
     }
 }
 
+/*  draws a string of text on the LCD at the specified position, colour and scale
+    uses draw_char() to draw each character in the string */
 static void draw_text(int x, int y, const char *message, uint16_t colour, int scale)
 {
+    // iterate through each character in the message string until the null terminator is reached
     for (const char *p = message; *p != '\0'; p++)
     {
         draw_char(x, y, *p, colour, scale);
 
-        // move to the next character
+        // move to the next character, 5 pixels for the character (this is how each character is defined in glyph_t font5x7[]) and + 1 for spacing
         x += 6 * scale;
     }
 }
 
+// formats the measured current as a string in either amperes or milliamperes
 static void format_current(char *buffer, size_t size, float current_ma)
 {
     if (fabsf(current_ma) >= 1000.0f)
@@ -725,7 +752,7 @@ static void draw_graph(struct esp_lcd_panel_t *panel_handle, uint32_t elapsed_ms
     {
         for (int i = 1; i < sample_count; i++)
         {
-            // calculated elapsed time between the two points we are connecting
+            // calculate the elapsed session time for both measurements
             uint32_t t0 = (uint32_t)samples[i - 1].timestamp_ms - session_start_ms;
             uint32_t t1 = (uint32_t)samples[i].timestamp_ms - session_start_ms;
 
@@ -1235,7 +1262,7 @@ void app_main(void)
     // use ESP32 default SPI bus configuration
     spi_bus_config_t bus_config = {
         .mosi_io_num = PIN_NUM_MOSI, // ESP32 sends data to the LCD via this pin from the ESP32's MOSI pin to the LCD's SDI pin
-        .miso_io_num = PIN_NUM_MISO, // ESP32 receives data from the LCD via this pin from the LCD's SDO pin to the ESP32's MISO pin (not used in this project)
+        .miso_io_num = PIN_NUM_MISO, // SPI data input used to receive data from the SD card
         .sclk_io_num = PIN_NUM_SCLK, // ESP32 provides clock signal to the LCD, via this pin to the LCD's SCLK pin
 
         // using normal SPI mode, so no need for WP and HD pins
